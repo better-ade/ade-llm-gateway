@@ -1,0 +1,4 @@
+# The toolchain is pinned to an exact version; tests/ci.rs checks it is the one in use.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"

@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # Plain git, no third-party action: nothing runs here that is not in this file.
+      - name: Check out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git init --quiet .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch --quiet --no-tags --depth 1 origin "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+
+      - name: Toolchain (the version pinned in rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: cargo-deny 0.20.2
+        run: cargo install --locked cargo-deny --version 0.20.2
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Supply chain
+        run: cargo deny check
+
+      - name: Release build
+        run: cargo build --locked --release

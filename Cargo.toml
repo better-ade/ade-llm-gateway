@@ -1,0 +1,27 @@
+[package]
+name = "ade-llm-gateway"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "ADE's own LLM gateway: a loopback-only Anthropic Messages API front for other model vendors"
+repository = "https://github.com/better-ade/ade-llm-gateway"
+publish = false
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "process", "sync", "signal"] }
+hyper = { version = "1", default-features = false, features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+zeroize = "1"
+subtle = { version = "2", default-features = false }
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
