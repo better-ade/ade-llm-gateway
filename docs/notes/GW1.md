@@ -34,7 +34,17 @@ The story's design note allows changes to how, not what. Each change below gives
 - **Proxy environment variables are ignored** (`HTTP(S)_PROXY`, `ALL_PROXY`). AC 9 says no other host.
 - **Helper commands need an absolute path.** No `PATH` lookup, so a planted binary cannot stand in for the helper.
   They inherit the gateway's environment plus the config's `env` table (the hub's helper needs `PATH`), with stdin
-  null and stderr discarded. They are killed on timeout and when dropped.
+  null and stderr discarded.
+- **A helper is done when it exits** (review finding F3). Reading stops when the helper process exits, after at most
+  250 ms more for what is left in the pipe, so a background process of its own that holds the pipe open cannot hold
+  up a request. The helper process itself is killed on a timeout or an error. Its own children are not: a child that
+  outlives the helper, or a helper killed at the timeout, is left to finish. A process-group kill would need `libc`
+  as a new direct crate (for `killpg`), so it is left for a later story.
+- **A failed helper run is held for 2 s** (review finding F2). Requests that waited on that run, and any that come
+  within 2 s, get the same 502 without running the helper again. A locked keychain then prompts once, not once per
+  request. A success clears it.
+- **At most 128 connections at once** (review finding F1). A connection past that is closed at once, with no answer.
+  When accept fails (no file descriptor left, say), the gateway waits 100 ms before it tries again instead of spinning.
 - **The key is checked as it is read:** at most 4096 bytes, printable ASCII, and no inner whitespace after the trim.
   Anything else gives a 502, so a helper printing an error message can never send that message upstream as a header.
 - **Key-like config fields are refused by word.** A field is refused if its name has a word from: key, apikey, token,
@@ -47,8 +57,9 @@ The story's design note allows changes to how, not what. Each change below gives
   are refused.
 
 ## Known limits (not fixed in GW1)
-- The key's copy inside hyper's `HeaderValue` is not zeroized (`Secret` and the Bearer string are). It is marked
-  sensitive, so hyper never prints it.
+- Not every copy of the key is zeroized (review finding F4). `Secret` and the Bearer string are. The copies in
+  hyper's `HeaderValue`, hyper's write buffer and rustls' buffers are not. The header is marked sensitive, so hyper
+  never prints it.
 - The TLS success path has no test. The tests use no real vendor, and trusting a test CA would need a code path that
   changes the root store. `upstream_only` shows the refusal of an untrusted certificate (UnknownCA, zero bytes sent).
   The owner's manual Claude Code check covers success against a real upstream.

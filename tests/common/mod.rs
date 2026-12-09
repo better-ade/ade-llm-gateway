@@ -228,6 +228,10 @@ impl Cfg {
 fn gateway_command(config: &Path, run_dir: &Path, extra_args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut c = Command::new(BIN);
     c.arg("--config").arg(config).args(extra_args);
+    controlled(c, run_dir, env)
+}
+
+fn controlled(mut c: Command, run_dir: &Path, env: &[(&str, &str)]) -> Command {
     // A controlled environment: the run dir is the home, the temp dir and the working dir.
     c.env_clear();
     c.env("PATH", std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()));
@@ -272,7 +276,23 @@ pub struct Gateway {
 impl Gateway {
     /// Starts the binary and waits for its `listening on 127.0.0.1:<port>` line.
     pub fn start(config: &Path, run_dir: &Path, port: u16, env: &[(&str, &str)]) -> Gateway {
-        let mut child = gateway_command(config, run_dir, &[], env).spawn().expect("spawn the gateway");
+        Gateway::launch(gateway_command(config, run_dir, &[], env), port)
+    }
+
+    /// Starts the binary with its open-file limit lowered to `limit` (`ulimit -n` in /bin/sh, then exec,
+    /// so the pid is the gateway's).
+    pub fn start_with_fd_limit(config: &Path, run_dir: &Path, port: u16, limit: u32) -> Gateway {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "ulimit -n \"$1\" && shift && exec \"$@\"", "sh", &limit.to_string(), BIN, "--config"]).arg(config);
+        Gateway::launch(controlled(c, run_dir, &[]), port)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().expect("child").id()
+    }
+
+    fn launch(mut command: Command, port: u16) -> Gateway {
+        let mut child = command.spawn().expect("spawn the gateway");
         let out = Arc::new(Mutex::new(Vec::new()));
         let err = Arc::new(Mutex::new(Vec::new()));
         let readers = vec![

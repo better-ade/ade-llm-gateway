@@ -32,10 +32,13 @@ credential) is refused. Keys never go in the file.
 ## Helpers (token and key)
 - Run with no shell: the given args, the gateway's environment plus `env`, stdin null, stderr discarded.
 - Each is run on first use and cached for its cache time. The key is also run once more after an upstream 401.
+- A failed run is held for 2 s: requests in that time get the same 502 without running the helper again.
+- The helper is done when it exits: output it leaves to a background process of its own is not waited for.
 - stdout is trimmed of ASCII whitespace. It must be 1 to 4096 bytes of printable ASCII (0x21 to 0x7e). Anything else,
   a non-zero exit or a timeout gives the client a 502.
 
 ## HTTP surface (127.0.0.1:<port> only)
+- At most 128 connections at once; a connection past that is closed at once, with no answer.
 - `POST /v1/messages` and `POST /v1/messages/count_tokens`; the query is forwarded. Other paths: 404. Other
   methods: 405 with `allow: POST`.
 - The local token goes in `x-api-key` or `Authorization: Bearer` (both are accepted; each value given must match).

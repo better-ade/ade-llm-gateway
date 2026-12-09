@@ -67,6 +67,31 @@ fn supply_chain_ci() {
     let fine: BTreeSet<String> =
         ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0"].iter().map(|s| s.to_string()).collect();
     assert!(!allowed.is_empty() && allowed.is_subset(&fine), "license allow-list: {allowed:?}");
+    // Exactly one license exception: Mozilla's root list in webpki-roots, as data. No other crate gets one.
+    let exceptions = licenses.get("exceptions").and_then(|v| v.as_array()).expect("[licenses] exceptions");
+    assert_eq!(exceptions.len(), 1, "license exceptions: {exceptions:?}");
+    let exception = exceptions[0].as_table().expect("an exception is a table");
+    assert_eq!(exception.get("crate").and_then(|v| v.as_str()), Some("webpki-roots"), "{exception:?}");
+    assert_eq!(strings(exception.get("allow")), ["CDLA-Permissive-2.0"], "{exception:?}");
+    assert_eq!(exception.len(), 2, "the exception has only `crate` and `allow`: {exception:?}");
+    // OpenSSL, native-tls and reqwest are banned outright (no wrapper may bring them in).
+    let banned = bans.get("deny").and_then(|v| v.as_array()).expect("[bans] deny");
+    let mut denied = BTreeSet::new();
+    for entry in banned {
+        match entry {
+            toml::Value::String(name) => {
+                denied.insert(name.clone());
+            }
+            toml::Value::Table(t) => {
+                assert!(!t.contains_key("wrappers"), "a ban with wrappers: {t:?}");
+                denied.insert(t.get("crate").or_else(|| t.get("name")).and_then(|v| v.as_str()).expect("a ban names its crate").to_string());
+            }
+            other => panic!("a [bans] deny entry is not a crate: {other:?}"),
+        }
+    }
+    for name in ["openssl", "openssl-sys", "native-tls", "reqwest"] {
+        assert!(denied.contains(name), "{name} is not banned: {denied:?}");
+    }
     let advisories = deny.get("advisories").and_then(|v| v.as_table()).expect("[advisories]");
     assert_eq!(advisories.get("yanked").and_then(|v| v.as_str()), Some("deny"));
 

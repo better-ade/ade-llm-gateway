@@ -16,6 +16,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use crate::config::Config;
 use crate::errors::{self, GwBody, Kind};
@@ -23,6 +24,11 @@ use crate::proxy::{self, Proxy};
 use crate::secret::Cached;
 
 const PATHS: &[&str] = &["/v1/messages", "/v1/messages/count_tokens"];
+/// The most connections served at once. A connection past it is closed at once, so idle
+/// connections cannot use up the process's file descriptors.
+const MAX_CONNECTIONS: usize = 128;
+/// The pause after a failed accept (no file descriptor left, say), so the loop does not spin.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 struct State {
     host: String,
@@ -61,13 +67,25 @@ pub async fn run(cfg: Config) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(_) => {
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                };
+                let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
+                    let _slot = slot;
                     let svc = service_fn(move |req| {
                         let state = Arc::clone(&state);
                         async move { Ok::<_, Infallible>(handle(&state, req).await) }

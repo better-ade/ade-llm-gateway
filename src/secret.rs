@@ -15,6 +15,11 @@ use zeroize::Zeroizing;
 pub const MAX_SECRET: usize = 4096;
 /// The most a helper may print before it is stopped (trailing whitespace included).
 const MAX_OUTPUT: usize = 16 * 1024;
+/// After the helper exits, how long to wait for what is left in its pipe. A background process of
+/// its own may hold the pipe open; the gateway does not wait for that.
+const DRAIN: Duration = Duration::from_millis(250);
+/// How long a failed run is held: requests in that time get its error without running the helper.
+const FAILURE_HOLD: Duration = Duration::from_secs(2);
 
 pub struct Secret(Zeroizing<Vec<u8>>);
 
@@ -50,6 +55,8 @@ pub enum HelperError {
 }
 
 /// Runs the helper and returns its stdout, trimmed. Without a shell; stdin and stderr are null.
+/// The helper is done when it exits (or closes stdout and exits); on a timeout or an error it is
+/// killed. Its own children are not.
 pub async fn run(helper: &Helper) -> Result<Secret, HelperError> {
     let (program, args) = helper.argv.split_first().ok_or(HelperError::Spawn)?;
     let mut cmd = tokio::process::Command::new(program);
@@ -62,26 +69,43 @@ pub async fn run(helper: &Helper) -> Result<Secret, HelperError> {
     let mut child = cmd.spawn().map_err(|_| HelperError::Spawn)?;
     let mut stdout = child.stdout.take().ok_or(HelperError::Spawn)?;
     let mut buf = Zeroizing::new(vec![0u8; MAX_OUTPUT + 1]);
+    let mut n = 0;
 
     let outcome = tokio::time::timeout(helper.timeout, async {
-        let mut n = 0;
-        loop {
+        // Read until the output ends or the helper exits, whichever comes first.
+        let status = loop {
             if n == buf.len() {
                 return Err(HelperError::TooLong);
             }
-            match stdout.read(&mut buf[n..]).await {
-                Ok(0) => break,
-                Ok(m) => n += m,
-                Err(_) => return Err(HelperError::Spawn),
+            tokio::select! {
+                read = stdout.read(&mut buf[n..]) => match read {
+                    Ok(0) => break child.wait().await.map_err(|_| HelperError::Exit)?,
+                    Ok(m) => n += m,
+                    Err(_) => return Err(HelperError::Spawn),
+                },
+                status = child.wait() => break status.map_err(|_| HelperError::Exit)?,
             }
+        };
+        // It has exited, so all it wrote is in the pipe: take that, without waiting on a process of
+        // its own that still holds the pipe open.
+        let _ = tokio::time::timeout(DRAIN, async {
+            while n < buf.len() {
+                match stdout.read(&mut buf[n..]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(m) => n += m,
+                }
+            }
+        })
+        .await;
+        if n == buf.len() {
+            return Err(HelperError::TooLong);
         }
-        let status = child.wait().await.map_err(|_| HelperError::Exit)?;
-        Ok((n, status))
+        Ok(status)
     })
     .await;
     drop(stdout);
 
-    let (n, status) = match outcome {
+    let status = match outcome {
         Ok(Ok(done)) => done,
         Ok(Err(e)) => {
             let _ = child.kill().await;
@@ -110,11 +134,20 @@ pub async fn run(helper: &Helper) -> Result<Secret, HelperError> {
 
 struct Held {
     value: Option<(Arc<Secret>, Instant)>,
+    failed: Option<(HelperError, Instant)>,
     generation: u64,
 }
 
+impl Held {
+    /// The last run's error, while it is held.
+    fn recent_failure(&self) -> Option<HelperError> {
+        self.failed.filter(|(_, at)| at.elapsed() < FAILURE_HOLD).map(|(e, _)| e)
+    }
+}
+
 /// A helper's secret, run on first use and held for `ttl`. One run at a time: requests that arrive
-/// while it runs wait for its result.
+/// while it runs wait for its result. A failure is held for `FAILURE_HOLD`, so those requests, and any
+/// in that time, get the same error without running the helper again (a locked keychain prompts once).
 pub struct Cached {
     helper: Helper,
     ttl: Duration,
@@ -123,7 +156,7 @@ pub struct Cached {
 
 impl Cached {
     pub fn new(helper: Helper, ttl: Duration) -> Cached {
-        Cached { helper, ttl, held: Mutex::new(Held { value: None, generation: 0 }) }
+        Cached { helper, ttl, held: Mutex::new(Held { value: None, failed: None, generation: 0 }) }
     }
 
     /// The held secret and its generation, running the helper if there is none or it is too old.
@@ -134,10 +167,14 @@ impl Cached {
         {
             return Ok((Arc::clone(s), held.generation));
         }
+        if let Some(e) = held.recent_failure() {
+            return Err(e);
+        }
         self.refill(&mut held).await
     }
 
-    /// The upstream refused generation `seen`: run the helper again, unless another request already did.
+    /// The upstream refused generation `seen`: run the helper again, unless another request already
+    /// did since. Then that run's result is shared: its secret, or its error while the error is held.
     pub async fn refresh_after_reject(&self, seen: u64) -> Result<(Arc<Secret>, u64), HelperError> {
         let mut held = self.held.lock().await;
         if held.generation != seen
@@ -145,12 +182,22 @@ impl Cached {
         {
             return Ok((Arc::clone(s), held.generation));
         }
+        if let Some(e) = held.recent_failure() {
+            return Err(e);
+        }
         self.refill(&mut held).await
     }
 
     async fn refill(&self, held: &mut Held) -> Result<(Arc<Secret>, u64), HelperError> {
         held.value = None;
-        let s = Arc::new(run(&self.helper).await?);
+        let s = match run(&self.helper).await {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                held.failed = Some((e, Instant::now()));
+                return Err(e);
+            }
+        };
+        held.failed = None;
         held.generation += 1;
         held.value = Some((Arc::clone(&s), Instant::now()));
         Ok((s, held.generation))

@@ -151,6 +151,56 @@ async fn key_from_command() {
     assert_eq!(hs.fake.count(), 0);
     drop(hs);
 
+    // Review finding F2: a failing run is shared. Requests that wait on it get its error, none runs the
+    // command again for a short time (2 s), and then it runs again; a success is used as usual.
+    let hs = harness("key-fail-shared", ok_json, |cfg, helpers| {
+        let r = sh_quote(&helpers.join("flaky.runs").display().to_string());
+        let body = format!(
+            "echo run >> {r}\nn=$(wc -l < {r} | tr -d ' ')\nif [ \"$n\" -eq 1 ]; then sleep 1; exit 1; fi\nprintf 'upstream-key-%s\\n' \"$n\""
+        );
+        cfg.key_cmd = vec![script(helpers, "flaky.sh", &body).display().to_string()];
+    })
+    .await;
+    let flaky_runs = hs.helpers.join("flaky.runs");
+    let started = Instant::now();
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let port = hs.port;
+        tasks.push(tokio::spawn(async move { post(port, "/v1/messages", BODY).await }));
+    }
+    for t in tasks {
+        assert_helper_failure(&t.await.expect("request task"), "a shared failure");
+    }
+    assert_eq!(runs(&flaky_runs), 1, "six requests during one failing run ran the command once");
+    assert!(started.elapsed() < Duration::from_secs(3), "the waiters did not run it again: {:?}", started.elapsed());
+    assert_helper_failure(&post(hs.port, "/v1/messages", BODY).await, "within the hold");
+    assert_eq!(runs(&flaky_runs), 1, "a request right after the failure gets it too");
+    assert_eq!(hs.fake.count(), 0);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(post(hs.port, "/v1/messages", BODY).await.status, 200, "after the hold the command runs again");
+    assert_eq!(runs(&flaky_runs), 2);
+    assert_eq!(hs.fake.seen()[0].values("x-api-key"), ["upstream-key-2"]);
+    drop(hs);
+
+    // Review finding F3: a command that prints the key and exits, leaving a background process that
+    // holds its output open, is done when it exits: the key is used at once, not after the time limit.
+    let hs = harness("key-bg", ok_json, |cfg, helpers| {
+        let pid = sh_quote(&helpers.join("bg.pid").display().to_string());
+        cfg.key_cmd = vec![script(helpers, "bg.sh", &format!("printf 'bg-key\\n'\nsleep 40 &\necho $! > {pid}")).display().to_string()];
+        cfg.key_timeout = Some(5);
+    })
+    .await;
+    let started = Instant::now();
+    let r = post(hs.port, "/v1/messages", BODY).await;
+    let took = started.elapsed();
+    if let Ok(pid) = fs::read_to_string(hs.helpers.join("bg.pid")) {
+        let _ = std::process::Command::new("kill").arg(pid.trim()).stderr(std::process::Stdio::null()).status();
+    }
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(took < Duration::from_secs(2), "the gateway waited for the background process: {took:?}");
+    assert_eq!(hs.fake.seen()[0].values("x-api-key"), ["bg-key"]);
+    drop(hs);
+
     // A command that hangs is stopped at the limit (1 s here; 10 s by default) and killed.
     let hs = harness("key-hang", ok_json, |cfg, helpers| {
         let pid = sh_quote(&helpers.join("hang.pid").display().to_string());
