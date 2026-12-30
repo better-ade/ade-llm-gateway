@@ -201,24 +201,89 @@ async fn key_from_command() {
     assert_eq!(hs.fake.seen()[0].values("x-api-key"), ["bg-key"]);
     drop(hs);
 
-    // A command that hangs is stopped at the limit (1 s here; 10 s by default) and killed.
+    // A command that hangs is stopped at the limit (3 s here; 10 s by default) and killed. It runs once
+    // before, outside the gateway: macOS can take over a second to start a new script the first time, and
+    // the limit would then stop it before it wrote its pid.
     let hs = harness("key-hang", ok_json, |cfg, helpers| {
         let pid = sh_quote(&helpers.join("hang.pid").display().to_string());
-        cfg.key_cmd = vec![script(helpers, "hang.sh", &format!("echo $$ > {pid}\nexec sleep 11")).display().to_string()];
-        cfg.key_timeout = Some(1);
+        cfg.key_cmd = vec![script(helpers, "hang.sh", &format!("[ \"$1\" = warm ] && exit 0\necho $$ > {pid}\nexec sleep 30")).display().to_string()];
+        cfg.key_timeout = Some(3);
     })
     .await;
+    let warm = std::process::Command::new(hs.helpers.join("hang.sh")).arg("warm").status().expect("warm run");
+    assert!(warm.success() && !hs.helpers.join("hang.pid").exists());
     let started = Instant::now();
     let r = post(hs.port, "/v1/messages", BODY).await;
     assert_helper_failure(&r, "timeout");
-    assert!(started.elapsed() < Duration::from_secs(5), "the limit held: {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(10), "the limit held: {:?}", started.elapsed());
     assert_eq!(hs.fake.count(), 0);
     let pid = fs::read_to_string(hs.helpers.join("hang.pid")).expect("pid").trim().to_string();
+    assert_gone(&pid, "the timed-out helper");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn helper_run_outlives_its_client() {
+    // A client that leaves does not cancel the run it started: the next request gets that run's key.
+    let hs = harness("key-left", ok_json, slow_key(2)).await;
+    let slow_runs = hs.helpers.join("slow.runs");
+    start_and_leave(hs.port, &slow_runs).await;
+    let r = post(hs.port, "/v1/messages", BODY).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(runs(&slow_runs), 1, "the run the first client started was used, not started again");
+    assert_eq!(hs.fake.count(), 1, "nothing went upstream for the client that left");
+    drop(hs);
+
+    // Such a run does not outlive the gateway: SIGTERM ends both.
+    let hs = harness("key-left-stop", ok_json, slow_key(30)).await;
+    start_and_leave(hs.port, &hs.helpers.join("slow.runs")).await;
+    let pid = fs::read_to_string(hs.helpers.join("slow.runs")).expect("pid").trim().to_string();
+    assert!(alive(&pid), "the run goes on after its client left");
+    let gw = hs.gw.pid().to_string();
+    assert!(std::process::Command::new("kill").arg(&gw).status().expect("kill").success());
+    assert_gone(&pid, "the helper of a stopped gateway");
+}
+
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().expect("kill -0").success()
+}
+
+fn assert_gone(pid: &str, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
-    while std::process::Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().expect("kill -0").success() {
-        assert!(Instant::now() < deadline, "the timed-out helper {pid} is still running");
+    while alive(pid) {
+        assert!(Instant::now() < deadline, "{what} ({pid}) is still running");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A key helper that writes its pid as a line in `slow.runs`, then takes `secs` to print a key.
+fn slow_key(secs: u32) -> impl FnOnce(&mut Cfg, &Path) {
+    move |cfg, helpers| {
+        let r = sh_quote(&helpers.join("slow.runs").display().to_string());
+        // The shell prints the key into the pipe first and becomes the sleep, so a kill leaves no child.
+        let body = format!("echo $$ >> {r}\nprintf 'slow-key\\n'\nexec sleep {secs}");
+        cfg.key_cmd = vec![script(helpers, "slow.sh", &body).display().to_string()];
+        cfg.key_timeout = Some(60);
+    }
+}
+
+/// Sends a request, waits until it has started the helper, and closes the connection.
+async fn start_and_leave(port: u16, runs_file: &Path) {
+    use std::io::Write;
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let mut req = String::from("POST /v1/messages HTTP/1.1\r\n");
+    for (k, v) in good_headers(port) {
+        req += &format!("{k}: {v}\r\n");
+    }
+    req += &format!("content-length: {}\r\n\r\n", BODY.len());
+    c.write_all(&[req.as_bytes(), BODY].concat()).expect("send");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runs(runs_file) == 0 {
+        assert!(Instant::now() < deadline, "the helper did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(c);
+    // Long enough for the gateway to see the close.
+    tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 const KEY: &str = "sk-sentinel-KEY-7f3a9c2e51d84b06";

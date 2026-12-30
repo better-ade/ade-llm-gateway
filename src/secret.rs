@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use zeroize::Zeroizing;
 
 /// The longest secret, after trimming.
@@ -148,20 +148,22 @@ impl Held {
 /// A helper's secret, run on first use and held for `ttl`. One run at a time: requests that arrive
 /// while it runs wait for its result. A failure is held for `FAILURE_HOLD`, so those requests, and any
 /// in that time, get the same error without running the helper again (a locked keychain prompts once).
+/// A run is not tied to the request that started it: if that client leaves, the run goes on and its
+/// result is held for the others. It ends with the helper, at its time limit, or with the gateway.
 pub struct Cached {
     helper: Helper,
     ttl: Duration,
-    held: Mutex<Held>,
+    held: Arc<Mutex<Held>>,
 }
 
 impl Cached {
     pub fn new(helper: Helper, ttl: Duration) -> Cached {
-        Cached { helper, ttl, held: Mutex::new(Held { value: None, failed: None, generation: 0 }) }
+        Cached { helper, ttl, held: Arc::new(Mutex::new(Held { value: None, failed: None, generation: 0 })) }
     }
 
     /// The held secret and its generation, running the helper if there is none or it is too old.
     pub async fn get(&self) -> Result<(Arc<Secret>, u64), HelperError> {
-        let mut held = self.held.lock().await;
+        let held = Arc::clone(&self.held).lock_owned().await;
         if let Some((s, at)) = &held.value
             && at.elapsed() < self.ttl
         {
@@ -170,13 +172,13 @@ impl Cached {
         if let Some(e) = held.recent_failure() {
             return Err(e);
         }
-        self.refill(&mut held).await
+        self.refill(held).await
     }
 
     /// The upstream refused generation `seen`: run the helper again, unless another request already
     /// did since. Then that run's result is shared: its secret, or its error while the error is held.
     pub async fn refresh_after_reject(&self, seen: u64) -> Result<(Arc<Secret>, u64), HelperError> {
-        let mut held = self.held.lock().await;
+        let held = Arc::clone(&self.held).lock_owned().await;
         if held.generation != seen
             && let Some((s, _)) = &held.value
         {
@@ -185,22 +187,29 @@ impl Cached {
         if let Some(e) = held.recent_failure() {
             return Err(e);
         }
-        self.refill(&mut held).await
+        self.refill(held).await
     }
 
-    async fn refill(&self, held: &mut Held) -> Result<(Arc<Secret>, u64), HelperError> {
-        held.value = None;
-        let s = match run(&self.helper).await {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                held.failed = Some((e, Instant::now()));
-                return Err(e);
-            }
-        };
-        held.failed = None;
-        held.generation += 1;
-        held.value = Some((Arc::clone(&s), Instant::now()));
-        Ok((s, held.generation))
+    /// Runs the helper in a task of its own, which keeps the lock until the result is stored: dropping
+    /// this future (the client left) does not stop the run.
+    async fn refill(&self, mut held: OwnedMutexGuard<Held>) -> Result<(Arc<Secret>, u64), HelperError> {
+        let helper = self.helper.clone();
+        let task = tokio::spawn(async move {
+            held.value = None;
+            let s = match run(&helper).await {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    held.failed = Some((e, Instant::now()));
+                    return Err(e);
+                }
+            };
+            held.failed = None;
+            held.generation += 1;
+            held.value = Some((Arc::clone(&s), Instant::now()));
+            Ok((s, held.generation))
+        });
+        // The task is never aborted; it fails to join only when the gateway is stopping.
+        task.await.unwrap_or(Err(HelperError::Spawn))
     }
 }
 

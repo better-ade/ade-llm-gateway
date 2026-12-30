@@ -33,6 +33,8 @@ credential) is refused. Keys never go in the file.
 - Run with no shell: the given args, the gateway's environment plus `env`, stdin null, stderr discarded.
 - Each is run on first use and cached for its cache time. The key is also run once more after an upstream 401.
 - A failed run is held for 2 s: requests in that time get the same 502 without running the helper again.
+- A run goes on when the client that started it leaves; its result is held for the next requests. Stopping the gateway
+  (SIGTERM or Ctrl-C) kills it.
 - The helper is done when it exits: output it leaves to a background process of its own is not waited for.
 - stdout is trimmed of ASCII whitespace. It must be 1 to 4096 bytes of printable ASCII (0x21 to 0x7e). Anything else,
   a non-zero exit or a timeout gives the client a 502.

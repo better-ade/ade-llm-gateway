@@ -40,6 +40,8 @@ The story's design note allows changes to how, not what. Each change below gives
   up a request. The helper process itself is killed on a timeout or an error. Its own children are not: a child that
   outlives the helper, or a helper killed at the timeout, is left to finish. A process-group kill would need `libc`
   as a new direct crate (for `killpg`), so it is left for a later story.
+- **A helper run is not tied to the client that started it.** It runs in its own task, which holds the lock and stores
+  the result. Before, a client that left killed the run, and the next request started it (and a keychain prompt) again.
 - **A failed helper run is held for 2 s** (review finding F2). Requests that waited on that run, and any that come
   within 2 s, get the same 502 without running the helper again. A locked keychain then prompts once, not once per
   request. A success clears it.
