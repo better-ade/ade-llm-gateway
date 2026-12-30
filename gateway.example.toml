@@ -1,0 +1,24 @@
+# ade-llm-gateway: an example config. It holds no key and never will: keys and the local token come
+# from commands, run at use (an argument list, no shell). Copy it, then change the commands and the URL.
+
+listen_port = 4141                      # the address is always 127.0.0.1
+max_body_bytes = 33554432               # 32 MiB; a larger request body gets a 413
+
+# What Claude Code must present (its apiKeyHelper prints the same value).
+[token]
+command = ["/hub/bin/secret", "gateway-token"]
+env = { HUB = "/hub", AGENT_KEYCHAIN_SERVICE = "ade-hub" }
+timeout_seconds = 10
+cache_seconds = 300
+
+# Exactly one upstream in this version: https, or http only to 127.0.0.1 or [::1] (Ollama, tests).
+[[upstream]]
+name = "first"
+base_url = "https://api.deepseek.com/anthropic"
+auth_header = "x-api-key"               # or "bearer"
+key_cache_seconds = 300                 # held this long; run again after an upstream 401
+
+[upstream.key]
+command = ["/hub/bin/secret", "deepseek-api-key"]
+env = { HUB = "/hub", AGENT_KEYCHAIN_SERVICE = "ade-hub" }
+timeout_seconds = 10
